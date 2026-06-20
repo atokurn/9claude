@@ -23,7 +23,7 @@ else
   echo "Need curl or wget." >&2
   exit 1
 fi
-chmod +x "$BIN_DIR/$CMD_NAME"
+chmod +x "$BIN_DIR/$CMD_NAME" "$BIN_DIR/9claude-proxy.py"
 
 echo "Installed: $BIN_DIR/$CMD_NAME"
 
