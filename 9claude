@@ -1,0 +1,468 @@
+#!/usr/bin/env bash
+#
+# 9claude — run Claude Code against 9router's API with auto-discovered models.
+#
+# 9router is a local OpenAI-compatible router. Its /v1/models endpoint lists the
+# currently available models. This wrapper starts a tiny local proxy (proxy.py)
+# that translates Anthropic <-> OpenAI protocols AND periodically re-fetches the
+# model list, so newly added 9router models become available without restarting.
+#
+# Auth is OPTIONAL — 9router runs on localhost and does not enforce keys.
+#
+# Subcommands:
+#   9claude                       — start claude with auto-discovered models
+#   9claude models                — print the current model list from 9router
+#   9claude config [KEY]          — set/replace the (optional) API key
+#   9claude pick [TIER] [MODEL]   — pin a model (tier defaults to "main")
+#                                   TIER ∈ main|opus|sonnet|haiku|subagent
+#   9claude pick --show          — print all current pins
+#   9claude pick --clear         — remove all pinned models
+#   9claude reset                 — delete the entire stored config
+#   9claude update                — re-run the installer
+#
+# Env vars:
+#   M9CLAUDE_UPSTREAM            default: http://localhost:20128
+#   M9CLAUDE_DISCOVERY_INTERVAL  default: 300 (seconds; 0 disables polling)
+#   NINEROUTER_API_KEY           optional Bearer token
+#   NINEROUTER_MODEL_MAIN        optional pin for the main thread model
+#   NINEROUTER_MODEL_OPUS        optional pin for /model opus
+#   NINEROUTER_MODEL_SONNET      optional pin for /model sonnet
+#   NINEROUTER_MODEL_HAIKU       optional pin for /model haiku
+#   NINEROUTER_MODEL_SUBAGENT    optional pin for sub-agents
+#   NINEROUTER_DEFAULT_MODEL     legacy alias for NINEROUTER_MODEL_MAIN
+#
+set -euo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/9claude"
+CONFIG_FILE="$CONFIG_DIR/config"
+UPSTREAM="${M9CLAUDE_UPSTREAM:-http://localhost:20128}"
+
+# Tiers in display order. Each maps to a Claude Code env var.
+TIERS="main:ANTHROPIC_MODEL opus:ANTHROPIC_DEFAULT_OPUS_MODEL sonnet:ANTHROPIC_DEFAULT_SONNET_MODEL haiku:ANTHROPIC_DEFAULT_HAIKU_MODEL subagent:CLAUDE_CODE_SUBAGENT_MODEL"
+
+say() { printf '%s\n' "$*" >&2; }
+
+# Trim leading/trailing whitespace.
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+# Look up the env-var name for a tier (e.g. main -> ANTHROPIC_MODEL).
+env_var_for_tier() {
+  local tier="$1"
+  local t v
+  for pair in $TIERS; do
+    t="${pair%%:*}"; v="${pair#*:}"
+    if [ "$t" = "$tier" ]; then printf '%s' "$v"; return 0; fi
+  done
+  return 1
+}
+
+# Uppercase a string without relying on bash 4+'s ${var^^} (macOS ships bash 3.2).
+to_upper() {
+  printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
+}
+
+# Config-file key suffix for a tier (e.g. main -> MAIN). Returns 1 if unknown.
+cfg_key_for_tier() {
+  local tier="$1"
+  is_known_tier "$tier" || return 1
+  printf 'NINEROUTER_MODEL_%s' "$(to_upper "$tier")"
+}
+
+# Validate that a tier name is one of the known tiers.
+is_known_tier() {
+  local tier="$1"
+  local t
+  for pair in $TIERS; do
+    t="${pair%%:*}"
+    if [ "$t" = "$tier" ]; then return 0; fi
+  done
+  return 1
+}
+
+# --- config file IO ---------------------------------------------------------
+
+# Read a single KEY=value line from the config file. Empty if absent.
+read_cfg_value() {
+  local key="$1"
+  [ -f "$CONFIG_FILE" ] || return 0
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "$key"=*) printf '%s' "${line#${key}=}"; return 0 ;;
+    esac
+  done < "$CONFIG_FILE"
+  return 0
+}
+
+# Rewrite the config file preserving order, replacing/inserting KEY=VALUE.
+upsert_cfg_value() {
+  local key="$1" value="$2"
+  mkdir -p "$CONFIG_DIR"
+  local tmp="${CONFIG_FILE}.tmp.$$"
+  local replaced=0
+  ( umask 077
+    if [ -f "$CONFIG_FILE" ]; then
+      while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+          "$key"=*) printf '%s=%s\n' "$key" "$value"; replaced=1 ;;
+          *)        printf '%s\n' "$line" ;;
+        esac
+      done < "$CONFIG_FILE"
+    fi
+    if [ "$replaced" -eq 0 ]; then
+      printf '%s=%s\n' "$key" "$value"
+    fi
+  ) > "$tmp"
+  mv "$tmp" "$CONFIG_FILE"
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+}
+
+# Remove a KEY line from the config (and any empty lines left behind).
+remove_cfg_value() {
+  local key="$1"
+  [ -f "$CONFIG_FILE" ] || return 0
+  grep -v "^${key}=" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" || true
+  mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+}
+
+save_key() {
+  local key
+  key="$(trim "$1")"
+  if [ -z "$key" ]; then
+    remove_cfg_value "NINEROUTER_API_KEY"
+    say "Stored key cleared."
+    return 0
+  fi
+  upsert_cfg_value "NINEROUTER_API_KEY" "$key"
+  say "Key saved to $CONFIG_FILE"
+}
+
+save_pinned_tier() {
+  local tier="$1" model="$2"
+  model="$(trim "$model")"
+  if [ -z "$model" ]; then
+    say "Refusing to pin an empty model id for tier '$tier'."
+    return 1
+  fi
+  local cfg_key
+  cfg_key="$(cfg_key_for_tier "$tier")" || { say "Unknown tier: $tier"; return 1; }
+  upsert_cfg_value "$cfg_key" "$model"
+  say "Pinned ${tier}: ${model}"
+}
+
+clear_all_pins() {
+  local tier t
+  for pair in $TIERS; do
+    t="${pair%%:*}"
+    remove_cfg_value "NINEROUTER_MODEL_$(to_upper "$t")"
+  done
+  say "All pinned models cleared."
+}
+
+show_pins() {
+  local any=0
+  say "Current pins:"
+  local tier v stored cfg_key
+  for pair in $TIERS; do
+    tier="${pair%%:*}"
+    v="${pair#*:}"
+    cfg_key="NINEROUTER_MODEL_$(to_upper "$tier")"
+    stored="$(read_cfg_value "$cfg_key")"
+    if [ -n "$stored" ]; then
+      say "  ${tier} (${v}) = ${stored}"
+      any=1
+    fi
+  done
+  if [ "$any" -eq 0 ]; then
+    say "  (none — all tiers will use the auto-discovered first model)"
+  fi
+}
+
+# --- 9router reachability ----------------------------------------------------
+
+# Print the current model list (one per line) to stdout. Returns 0 on success.
+list_upstream_models() {
+  local url="$UPSTREAM/v1/models"
+  local out
+  if command -v curl >/dev/null 2>&1; then
+    if ! out="$(curl -fsSL --max-time 5 "$url" 2>&1)"; then
+      say "Could not reach 9router at $url" >&2
+      return 1
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if ! out="$(wget -qO- --timeout=5 "$url" 2>&1)"; then
+      say "Could not reach 9router at $url" >&2
+      return 1
+    fi
+  else
+    say "Need curl or wget to query 9router." >&2
+    return 1
+  fi
+  # Parse "id" fields with whatever is available. Prefer python3 for robustness.
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$out" | python3 -c "
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    for m in data.get('data', []):
+        mid = m.get('id')
+        if mid: print(mid)
+except Exception as e:
+    sys.stderr.write(f'parse error: {e}\n')
+    sys.exit(2)
+"
+  else
+    # Fallback: best-effort grep. Good enough for OpenAI-shaped responses.
+    printf '%s\n' "$out" | grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]+"' | sed -E 's/.*"([^"]+)"$/\1/'
+  fi
+}
+
+# --- subcommands -------------------------------------------------------------
+
+case "${1:-}" in
+  models|--models|list-models|--list-models)
+    say "Querying 9router at $UPSTREAM ..."
+    if list_upstream_models; then
+      exit 0
+    fi
+    say "Tip: is 9router running? Override the URL via M9CLAUDE_UPSTREAM."
+    exit 1
+    ;;
+  config|--config|set-key|--set-key|change|--change|change-key|--change-key)
+    save_key "${2:-}"
+    say "Done. Run '9claude' to start."
+    exit 0
+    ;;
+  reset|--reset)
+    rm -f "$CONFIG_FILE"
+    say "Stored config removed."
+    exit 0
+    ;;
+  pick|--pick)
+    case "${2:-}" in
+      --show|-s|show)
+        show_pins
+        exit 0
+        ;;
+      --clear|-c|clear)
+        clear_all_pins
+        exit 0
+        ;;
+      --help|-h|help)
+        cat <<EOF 1>&2
+Usage:
+  9claude pick <MODEL_ID>             Pin MODEL_ID to tier 'main'
+  9claude pick <TIER> <MODEL_ID>      Pin MODEL_ID to TIER
+  9claude pick --show                 Show current pins
+  9claude pick --clear                Remove all pins
+
+Tiers: main, opus, sonnet, haiku, subagent
+EOF
+        exit 0
+        ;;
+    esac
+    # Two forms: `pick <model>` (defaults to main) or `pick <tier> <model>`
+    if [ -z "${2:-}" ]; then
+      say "Usage: 9claude pick <MODEL_ID>  OR  9claude pick <TIER> <MODEL_ID>"
+      say "       (try '9claude pick --help' for the full list)"
+      exit 2
+    fi
+    if [ -n "${3:-}" ]; then
+      # Tier + model form
+      if ! is_known_tier "$2"; then
+        say "Unknown tier: $2"
+        say "Valid tiers: main, opus, sonnet, haiku, subagent"
+        exit 2
+      fi
+      save_pinned_tier "$2" "$3"
+    else
+      # Bare model id -> tier main
+      save_pinned_tier "main" "$2"
+    fi
+    say "Done. Run '9claude' to start (it will use the pinned model)."
+    exit 0
+    ;;
+  update|--update|upgrade|--upgrade)
+    say "Updating 9claude to the latest version..."
+    curl -fsSL "https://raw.githubusercontent.com/atokurn/9claude/main/install.sh" | bash
+    exit $?
+    ;;
+esac
+
+# --- resolve the key (optional) ---------------------------------------------
+
+KEY="$(read_cfg_value NINEROUTER_API_KEY)"
+if [ -n "${NINEROUTER_API_KEY:-}" ]; then
+  KEY="$(trim "$NINEROUTER_API_KEY")"
+fi
+# Persist env-provided key on first run.
+if [ -n "${NINEROUTER_API_KEY:-}" ] && [ -z "$(read_cfg_value NINEROUTER_API_KEY)" ]; then
+  save_key "$KEY" || true
+fi
+
+# --- launch ------------------------------------------------------------------
+
+if ! command -v claude >/dev/null 2>&1; then
+  say "claude CLI not found on PATH."
+  say "Install Claude Code first: https://docs.claude.com/en/docs/claude-code"
+  exit 127
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+if [ -z "$SCRIPT_DIR" ] || [ ! -f "$SCRIPT_DIR/proxy.py" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" 2>/dev/null && pwd || true)"
+fi
+PROXY_SCRIPT="${SCRIPT_DIR:-.}/proxy.py"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  say "python3 not found on PATH."
+  say "9claude needs Python 3 to run the translation proxy."
+  say "Install: brew install python3 (macOS) or your distro's package manager."
+  exit 127
+fi
+
+if [ ! -f "$PROXY_SCRIPT" ]; then
+  say "proxy.py not found at $PROXY_SCRIPT"
+  say "Re-run the installer:"
+  say "  curl -fsSL https://raw.githubusercontent.com/atokurn/9claude/main/install.sh | bash"
+  exit 1
+fi
+
+# --- resolve per-tier model pins --------------------------------------------
+# Precedence per tier:
+#   1. env NINEROUTER_MODEL_<TIER> (or legacy NINEROUTER_DEFAULT_MODEL for main)
+#   2. stored NINEROUTER_MODEL_<TIER> in config
+#   3. freshly-discovered first model from 9router (filled in after proxy starts)
+#   4. literal "default" as last-resort fallback
+
+# Fetch the proxy's freshly-discovered first model so pins WITHOUT a stored
+# value still track 9router's live catalog. Done before launch.
+DEFAULT_MODEL=""
+PROXY_PORT_FILE="$(mktemp -t 9claude-proxy-port)"
+PROXY_LOG="$(mktemp -t 9claude-proxy-log)"
+
+M9CLAUDE_PORT=0 \
+M9CLAUDE_HOST=127.0.0.1 \
+M9CLAUDE_PORT_FILE="$PROXY_PORT_FILE" \
+M9CLAUDE_UPSTREAM="$UPSTREAM" \
+M9CLAUDE_DISCOVERY_INTERVAL="${M9CLAUDE_DISCOVERY_INTERVAL:-300}" \
+M9CLAUDE_LOG_LEVEL="${M9CLAUDE_LOG_LEVEL:-1}" \
+NINEROUTER_API_KEY="$KEY" \
+NINEROUTER_DEFAULT_MODEL="" \
+  python3 "$PROXY_SCRIPT" >"$PROXY_LOG" 2>&1 &
+PROXY_PID=$!
+
+# Wait up to ~10s for the proxy to write its port file (initial model fetch
+# adds a bit of startup latency).
+PROXY_PORT=""
+for _ in $(seq 1 50); do
+  if [ -f "$PROXY_PORT_FILE" ]; then
+    PROXY_PORT="$(tr -d '[:space:]' < "$PROXY_PORT_FILE" 2>/dev/null || true)"
+    if [ -n "$PROXY_PORT" ]; then break; fi
+  fi
+  if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+    say "Translation proxy exited before becoming ready. Log:"
+    sed 's/^/  /' "$PROXY_LOG" >&2 || true
+    rm -f "$PROXY_PORT_FILE" "$PROXY_LOG"
+    exit 1
+  fi
+  sleep 0.2
+done
+
+if [ -z "$PROXY_PORT" ] || ! kill -0 "$PROXY_PID" 2>/dev/null; then
+  say "Translation proxy failed to start. Log:"
+  sed 's/^/  /' "$PROXY_LOG" >&2 || true
+  kill "$PROXY_PID" 2>/dev/null || true
+  rm -f "$PROXY_PORT_FILE" "$PROXY_LOG"
+  exit 1
+fi
+
+# Pull the freshly-discovered first model from the proxy's cache.
+if command -v curl >/dev/null 2>&1; then
+  RESP="$(curl -fsSL --max-time 3 "http://127.0.0.1:$PROXY_PORT/v1/models?refresh=1" 2>/dev/null || true)"
+  if [ -n "$RESP" ] && command -v python3 >/dev/null 2>&1; then
+    DEFAULT_MODEL="$(printf '%s' "$RESP" | python3 -c "
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    rows = data.get('data') or []
+    if rows and rows[0].get('id'):
+        print(rows[0]['id'])
+except Exception:
+    pass
+")"
+  fi
+fi
+
+if [ -z "$DEFAULT_MODEL" ]; then
+  say "No models discovered from 9router. Falling back to 'default'."
+  say "Run '9claude models' to verify 9router is reachable."
+  DEFAULT_MODEL="default"
+else
+  say "Auto-discovered first model: $DEFAULT_MODEL"
+fi
+
+# Resolve each tier through its precedence chain.
+resolve_tier() {
+  local tier="$1"
+  local cfg_key="NINEROUTER_MODEL_$(to_upper "$tier")"
+  local env_var_name="$cfg_key"
+  local model=""
+  # 1. Env override (with legacy NINEROUTER_DEFAULT_MODEL for main).
+  if [ "$tier" = "main" ] && [ -n "${NINEROUTER_DEFAULT_MODEL:-}" ]; then
+    model="$(trim "$NINEROUTER_DEFAULT_MODEL")"
+  fi
+  if [ -z "$model" ] && [ -n "${!env_var_name:-}" ]; then
+    model="$(trim "${!env_var_name}")"
+  fi
+  # 2. Stored pin in config file.
+  if [ -z "$model" ]; then
+    model="$(read_cfg_value "$cfg_key")"
+  fi
+  # 3. Freshly-discovered first model.
+  if [ -z "$model" ]; then
+    model="$DEFAULT_MODEL"
+  fi
+  printf '%s' "$model"
+}
+
+MODEL_MAIN="$(resolve_tier main)"
+MODEL_OPUS="$(resolve_tier opus)"
+MODEL_SONNET="$(resolve_tier sonnet)"
+MODEL_HAIKU="$(resolve_tier haiku)"
+MODEL_SUBAGENT="$(resolve_tier subagent)"
+
+# Pretty-print the resolved model map.
+say "Model map:"
+say "  main     -> $MODEL_MAIN    (ANTHROPIC_MODEL)"
+say "  opus     -> $MODEL_OPUS    (ANTHROPIC_DEFAULT_OPUS_MODEL)"
+say "  sonnet   -> $MODEL_SONNET  (ANTHROPIC_DEFAULT_SONNET_MODEL)"
+say "  haiku    -> $MODEL_HAIKU   (ANTHROPIC_DEFAULT_HAIKU_MODEL)"
+say "  subagent -> $MODEL_SUBAGENT (CLAUDE_CODE_SUBAGENT_MODEL)"
+
+# Kill the proxy when claude exits (any cause).
+cleanup() {
+  if [ -n "${PROXY_PID:-}" ] && kill -0 "$PROXY_PID" 2>/dev/null; then
+    kill "$PROXY_PID" 2>/dev/null || true
+    wait "$PROXY_PID" 2>/dev/null || true
+  fi
+  rm -f "${PROXY_PORT_FILE:-}" "${PROXY_LOG:-}" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$PROXY_PORT"
+export ANTHROPIC_AUTH_TOKEN="$KEY"
+export ANTHROPIC_MODEL="$MODEL_MAIN"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL_OPUS"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL_SONNET"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL_HAIKU"
+export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL_SUBAGENT"
+export CLAUDE_CODE_EFFORT_LEVEL="max"
+
+exec claude --dangerously-skip-permissions "$@"
