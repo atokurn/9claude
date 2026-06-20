@@ -1,9 +1,10 @@
 # 9claude — run Claude Code against 9router's API with auto-discovered models (Windows).
 #
 # 9router is a local OpenAI-compatible router. Its /v1/models endpoint lists the
-# currently available models. This wrapper starts a tiny local proxy (proxy.py)
-# that translates Anthropic <-> OpenAI protocols AND periodically re-fetches the
-# model list, so newly added 9router models become available without restarting.
+# currently available models. This wrapper starts a tiny local proxy
+# (9claude-proxy.py) that translates Anthropic <-> OpenAI protocols AND
+# periodically re-fetches the model list, so newly added 9router models become
+# available without restarting.
 #
 # Auth is OPTIONAL — 9router runs on localhost and does not enforce keys.
 #
@@ -225,7 +226,7 @@ if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
 }
 
 $ScriptDir   = Split-Path -Parent $MyInvocation.MyCommand.Definition
-$ProxyScript = Join-Path $ScriptDir 'proxy.py'
+$ProxyScript = Join-Path $ScriptDir '9claude-proxy.py'
 
 $pythonCmd = $null
 foreach ($c in 'python3', 'python', 'py') {
@@ -239,7 +240,7 @@ if (-not $pythonCmd) {
 }
 
 if (-not (Test-Path $ProxyScript)) {
-  Write-Host "proxy.py not found at $ProxyScript"
+  Write-Host "9claude-proxy.py not found at $ProxyScript"
   Write-Host 'Re-run the installer:'
   Write-Host "  irm $RepoRaw/install.ps1 | iex"
   exit 1

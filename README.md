@@ -186,7 +186,7 @@ M9CLAUDE_DISCOVERY_INTERVAL=0  9claude   # disable background polling (manual re
 **macOS / Linux**
 
 ```bash
-rm ~/.local/bin/9claude ~/.local/bin/proxy.py
+rm ~/.local/bin/9claude ~/.local/bin/9claude-proxy.py
 rm -rf ~/.config/9claude
 ```
 
@@ -196,6 +196,20 @@ rm -rf ~/.config/9claude
 Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Programs\9claude"
 Remove-Item -Recurse -Force "$env:APPDATA\9claude"
 ```
+
+## Coexistence with other Claude Code wrappers (e.g. `m3claude`)
+
+`9claude` and `m3claude` can run side-by-side on the same machine. They use
+distinct wrapper binary names, config directories, and proxy env-var
+namespaces, so they don't collide in `~/.local/bin/`, `~/.config/`, or your
+shell environment.
+
+The one thing to know: `9claude` installs its translation proxy as
+`~/.local/bin/9claude-proxy.py`, not `proxy.py`, so it never overwrites
+`m3claude`'s `~/.local/bin/proxy.py`. You can run `m3claude` in one terminal
+and `9claude` in another at the same time — each spawns its own proxy on its
+own OS-assigned port, and each shell's `ANTHROPIC_BASE_URL` points at the
+correct one.
 
 <!-- ## Credits
 

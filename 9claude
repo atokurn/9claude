@@ -3,9 +3,10 @@
 # 9claude — run Claude Code against 9router's API with auto-discovered models.
 #
 # 9router is a local OpenAI-compatible router. Its /v1/models endpoint lists the
-# currently available models. This wrapper starts a tiny local proxy (proxy.py)
-# that translates Anthropic <-> OpenAI protocols AND periodically re-fetches the
-# model list, so newly added 9router models become available without restarting.
+# currently available models. This wrapper starts a tiny local proxy
+# (9claude-proxy.py) that translates Anthropic <-> OpenAI protocols AND
+# periodically re-fetches the model list, so newly added 9router models become
+# available without restarting.
 #
 # Auth is OPTIONAL — 9router runs on localhost and does not enforce keys.
 #
@@ -315,10 +316,10 @@ if ! command -v claude >/dev/null 2>&1; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
-if [ -z "$SCRIPT_DIR" ] || [ ! -f "$SCRIPT_DIR/proxy.py" ]; then
+if [ -z "$SCRIPT_DIR" ] || [ ! -f "$SCRIPT_DIR/9claude-proxy.py" ]; then
   SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" 2>/dev/null && pwd || true)"
 fi
-PROXY_SCRIPT="${SCRIPT_DIR:-.}/proxy.py"
+PROXY_SCRIPT="${SCRIPT_DIR:-.}/9claude-proxy.py"
 
 if ! command -v python3 >/dev/null 2>&1; then
   say "python3 not found on PATH."
@@ -328,7 +329,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 if [ ! -f "$PROXY_SCRIPT" ]; then
-  say "proxy.py not found at $PROXY_SCRIPT"
+  say "9claude-proxy.py not found at $PROXY_SCRIPT"
   say "Re-run the installer:"
   say "  curl -fsSL https://raw.githubusercontent.com/atokurn/9claude/main/install.sh | bash"
   exit 1

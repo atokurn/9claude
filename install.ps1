@@ -10,8 +10,8 @@ $Dest = Join-Path $env:LOCALAPPDATA 'Programs\9claude'
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 
 Write-Host "Installing 9claude to $Dest ..."
-Invoke-WebRequest -UseBasicParsing "$Repo/9claude.ps1" -OutFile (Join-Path $Dest '9claude.ps1')
-Invoke-WebRequest -UseBasicParsing "$Repo/proxy.py"      -OutFile (Join-Path $Dest 'proxy.py')
+Invoke-WebRequest -UseBasicParsing "$Repo/9claude.ps1"     -OutFile (Join-Path $Dest '9claude.ps1')
+Invoke-WebRequest -UseBasicParsing "$Repo/9claude-proxy.py" -OutFile (Join-Path $Dest '9claude-proxy.py')
 
 # A .cmd shim so `9claude` works from cmd.exe and PowerShell alike.
 $shim = @'
